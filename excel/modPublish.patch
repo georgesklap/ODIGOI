@@ -1,0 +1,21 @@
+--- a/modPublish.bas
++++ b/modPublish.bas
+@@ -343,5 +343,17 @@
+         If p > 1 Then jCol = jCol & ","
+         jCol = jCol & "{""id"":" & CStr(p) & ",""name"":" & Q(nm(i)) & ",""category"":" & Q(cat(i)) & _
+-               ",""color"":" & Q(HexColor(wsA.Cells(r, NAME_COL).Interior.Color)) & "}"
++               ",""color"":" & Q(HexColor(wsA.Cells(r, NAME_COL).Interior.Color)) & ",""leaveBalance"":{"
++        For k = 3 To 4
++            v = wsA.Cells(r, k).Value2
++            If VarType(v) <> vbDouble And VarType(v) <> vbLong And VarType(v) <> vbInteger Then
++                errMsg = E_CELLERR() & " " & wsA.Cells(r, k).Address(False, False)
++                Exit Function
++            End If
++            If k = 3 Then
++                jCol = jCol & """regular"":" & Trim$(Str$(v))
++            Else
++                jCol = jCol & ",""short"":" & Trim$(Str$(v)) & "}}"
++            End If
++        Next k
+         arrU = wsA.Range(wsA.Cells(r, DAY_COL), wsA.Cells(r, DAY_COL + nDays - 1)).Value
+         arrL = wsA.Range(wsA.Cells(lowRow(i), DAY_COL), wsA.Cells(lowRow(i), DAY_COL + nDays - 1)).Value

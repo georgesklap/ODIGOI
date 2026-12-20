@@ -169,13 +169,27 @@ function viewLeave() {
       ? `<button class="cd has" data-lday="${i}" aria-label="${dd + 1} ${MONTHS_GEN[m]}: ${n} ${n === 1 ? 'απών' : 'απόντες'}"><span class="dn">${dd + 1}</span><span class="cnt">${n}</span></button>`
       : `<div class="cd"><span class="dn">${dd + 1}</span></div>`;
   }
-  const n = d.colleagues.length, half = Math.ceil(n / 2);
-  const col = (a, b) => '<ul class="cl">' + d.colleagues.slice(a, b).map((c, k) => `<li><span class="no">${a + k + 1}.</span>${nm(c.name)}</li>`).join('') + '</ul>';
   return `<h2 class="ptitle">Άδειες</h2>
     <div class="mnav"><button class="arrow" id="mPrev" ${m === 0 ? 'disabled' : ''} aria-label="Προηγούμενος μήνας">‹</button>${monthSelect('mSel')}<button class="arrow" id="mNext" ${m === 11 ? 'disabled' : ''} aria-label="Επόμενος μήνας">›</button></div>
     <div class="cal"><div class="ch">${WD2.map(w => `<div>${w}</div>`).join('')}</div><div class="cg">${cells}</div></div>
     <div class="lgd"><span class="sw"></span>Αριθμός συναδέλφων σε άδεια</div>
-    <div class="card team"><b>Συνάδελφοι (${n})</b><div class="cols">${col(0, half)}${col(half, n)}</div></div>`;
+    ${leaveTeam(d.colleagues)}`;
+}
+function leaveTeam(people) {
+  const n = people.length, half = Math.ceil(n / 2);
+  // Διατηρούμε τη λίστα και για παλαιότερες αποθηκευμένες δημοσιεύσεις.
+  if (!people.some(c => c.leaveBalance)) {
+    const col = (a, b) => '<ul class="cl">' + people.slice(a, b).map((c, k) => `<li><span class="no">${a + k + 1}.</span>${nm(c.name)}</li>`).join('') + '</ul>';
+    return `<div class="card team"><b>Συνάδελφοι (${n})</b><div class="cols">${col(0, half)}${col(half, n)}</div></div>`;
+  }
+  const value = v => Number.isFinite(v) ? String(v).replace('.', ',') : '—';
+  const rows = people.map((c, i) => `<tr><th scope="row">${i + 1}. ${esc(c.name)}</th>
+    <td>${value(c.leaveBalance?.regular)}</td><td>${value(c.leaveBalance?.short)}</td></tr>`).join('');
+  return `<div class="card"><table class="balances">
+    <caption>Πραγματικά υπόλοιπα αδειών</caption>
+    <thead><tr><th scope="col">Οδηγοί (${n})</th><th scope="col">Κ.Α.</th><th scope="col">Β.Α.</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    <div class="note">Κ.Α. Κανονική άδεια · Β.Α. Βραχεία άδεια<br>Υπόλοιπα σε ημέρες</div></div>`;
 }
 /* μακριά ονόματα: μικραίνει λίγο τη γραμματοσειρά αντί να κοπούν */
 function fitTeam() {

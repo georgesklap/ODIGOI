@@ -111,3 +111,10 @@ table.owed td.n span { display:inline-block; min-width:52px; border-radius:8px; 
 .mbox .mx { position:absolute; top:10px; right:10px; width:40px; height:40px; border-radius:12px; border:1px solid var(--line); background:#fff; font-size:18px; }
 .mbox .mleg { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:13px; color:var(--mute); margin:8px 0 12px; }
 .mbox .primary { height:50px; }
+.balances { width:100%; border-collapse:collapse; font-size:16px; }
+.balances caption { text-align:left; color:var(--blue); font-size:20px; font-weight:700; }
+.balances th, .balances td { padding:9px 3px; border-bottom:1px solid var(--soft); }
+.balances thead th { font-size:14px; color:var(--mute); border-bottom:2px solid var(--line); }
+.balances th:first-child { text-align:left; overflow-wrap:anywhere; }
+.balances tbody th { font-weight:600; }
+.balances td { text-align:center; min-width:3em; font-weight:800; font-variant-numeric:tabular-nums; }
