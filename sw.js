@@ -1,5 +1,5 @@
 /* ΟΔΗΓΟΙ service worker: αποθηκεύει μόνο τα αρχεία της εφαρμογής. Τα δεδομένα τα διαχειρίζεται το app.js. */
-const SHELL = 'odigoi-shell-v2';
+const SHELL = 'odigoi-shell-v4';   // v4: πολυετής δημοσίευση (επιλογή έτους)
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
