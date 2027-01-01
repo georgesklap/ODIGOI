@@ -1,7 +1,7 @@
-/* ΟΔΗΓΟΙ service worker (έκδοση 2.2): αποθηκεύει μόνο τα αρχεία της εφαρμογής. Τα δεδομένα τα διαχειρίζεται το app.js.
+/* ΟΔΗΓΟΙ service worker (έκδοση 2.3.1): αποθηκεύει μόνο τα αρχεία της εφαρμογής. Τα δεδομένα τα διαχειρίζεται το app.js.
  * Δίκτυο πρώτα χωρίς την cache του browser (cache:'no-cache'), ώστε κάθε νέα έκδοση να φτάνει με την πρώτη σύνδεση.
  * Χωρίς σύνδεση: τα αποθηκευμένα αρχεία της εφαρμογής (και τα δεδομένα από το app.js). */
-const VERSION = '2.2.0';
+const VERSION = '2.3.1';
 const SHELL = 'odigoi-shell-' + VERSION;
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'];

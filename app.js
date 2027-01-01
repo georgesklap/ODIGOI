@@ -1,10 +1,10 @@
-/* ΟΔΗΓΟΙ — εφαρμογή μόνο προβολής (ανεξάρτητη από την εφαρμογή ΑΞΥΠ) — έκδοση 2.2.
+/* ΟΔΗΓΟΙ — εφαρμογή μόνο προβολής (ανεξάρτητη από την εφαρμογή ΑΞΥΠ) — έκδοση 2.3.1.
  * Πολυετής: data/years.json = λίστα ετών, data/odigoi-<έτος>.json = κρυπτογραφημένα δεδομένα κάθε έτους.
  * Αν δεν υπάρχει ακόμη λίστα ετών, διαβάζει το παλιό ενιαίο data/odigoi.json (ασφαλής μετάβαση).
  * Δεν κάνει κανέναν υπολογισμό ρεπό, νυχτερινών ή πενθημέρων: εμφανίζει τις τιμές του Excel.
  * Κρυπτογράφηση: PBKDF2-SHA256 -> AES-256-CBC + HMAC-SHA256 (encrypt-then-MAC). */
 'use strict';
-const APP_VERSION = '2.2.0';      /* ίδια τιμή στα version.json, sw.js και index.html (?v=) */
+const APP_VERSION = '2.3.1';      /* ίδια τιμή στα version.json, sw.js και index.html (?v=) */
 const LEGACY_URL = 'data/odigoi.json';
 const INDEX_URL = 'data/years.json';
 const INDEX_FMT = 'odigoi-years-1';
@@ -55,62 +55,154 @@ const loadKeys = () => idbOp('readonly', st => st.get('keys')).catch(() => null)
 const forgetKeys = () => idbOp('readwrite', st => st.delete('keys')).catch(() => null);
 
 /* ---------------- φόρτωση δεδομένων ---------------- */
-/* δίκτυο πρώτα (χωρίς cache του browser)· αντίγραφο ανά αρχείο για χρήση χωρίς σύνδεση */
-let sequence = 0;
-async function remember(url, obj, id) {
-  try {
-    const cache = await caches.open('odigoi-data');
-    if (id === sequence) await cache.put(url, new Response(JSON.stringify(obj), {headers:{'Content-Type':'application/json'}}));
-  } catch (_) {}
+/* Κάθε πηγή χρησιμοποιεί το δικό της ευρετήριο και δικό της χρονικό όριο.
+ * Η κοινή cache περιέχει μόνο επαληθευμένες δημοσιεύσεις, με τα ίδια URL όπως στη 2.2. */
+const RAW_BASE = 'https://raw.githubusercontent.com/georgesklap/ODIGOI/main/';
+const SOURCES = ['', RAW_BASE];
+const HEADER_TIMEOUT = 8000, SOURCE_TIMEOUT = 30000;
+let sequence = 0, activeLoad;
+let writes = Promise.resolve();
+
+function timestamp(s) {
+  // Το Excel γράφει τοπική ώρα χωρίς ζώνη. Σύγκριση ανεξάρτητη από τη ζώνη του κινητού.
+  if (typeof s !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(s)) return NaN;
+  const t = Date.parse(s + 'Z');
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0,19) === s ? t : NaN;
 }
-async function fetchJson(url, check, cacheOnly=false) {
-  if (!cacheOnly) try {
-    const r = await fetch(url + '?t=' + Date.now(), {cache:'no-store'});
-    if (r.ok) {
-      const obj = await r.json();
-      if (check(obj)) return {obj, cached:false};
-    }
-  } catch (_) {}
-  const r = await (await caches.open('odigoi-data')).match(url);
-  if (r) {
-    const obj = await r.json();
-    if (check(obj)) return {obj, cached:true};
-  }
-  throw Error('unavailable');
+// Το Excel γράφει ώρα Ελλάδας. Χρησιμοποιούμε το Date της απόκρισης
+// όπου είναι ορατό (στο Raw μπορεί να μη διατίθεται μέσω CORS).
+let serverClock;
+function observeClock(response) {
+  const utc=Date.parse(response.headers.get('Date'));
+  if (Number.isFinite(utc)) serverClock={utc,seen:performance.now()};
+}
+const athens=new Intl.DateTimeFormat('en-GB',{
+  timeZone:'Europe/Athens',year:'numeric',month:'2-digit',day:'2-digit',
+  hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'
+});
+function athensTime() {
+  const utc=serverClock ? serverClock.utc+performance.now()-serverClock.seen : Date.now();
+  const part=Object.fromEntries(athens.formatToParts(utc).map(p=>[p.type,p.value]));
+  return Date.UTC(+part.year,part.month-1,+part.day,+part.hour,+part.minute,+part.second);
+}
+function rank(stamp) {
+  const t=timestamp(stamp);
+  if (!Number.isFinite(t)) return -Infinity;
+  const now=athensTime();
+  // Όταν και οι δύο ώρες είναι ύποπτες διατηρούμε τη μεταξύ τους σειρά.
+  return t>now+86400000 ? t-1e15 : t;
+}
+function indexOfYears(obj) {
+  if (obj?.format !== INDEX_FMT || !Number.isFinite(timestamp(obj.updated)) ||
+      !Array.isArray(obj.years) || !obj.years.length ||
+      !obj.years.every(y => Number.isInteger(y) && y>=1900 && y<=9999)) return null;
+  return {format:INDEX_FMT, updated:obj.updated, years:[...new Set(obj.years)].sort((a,b)=>a-b)};
 }
 function defaultYear(years) {
-  const prev = years.filter(y => y <= new Date().getFullYear());
+  const current=new Date(athensTime()).getUTCFullYear();
+  const prev = years.filter(y => y <= current);
   return prev.length ? prev[prev.length-1] : years[0];
 }
-function envelope(e) { return e && e.format === FMT && e.kdf && e.kdf.salt && e.ct && e.tag && e.iv; }
-async function fetchEnvelope(requested,id) {
-  let years=S.years, offline=false;
+function envelope(e) {
   try {
-    const ix=await fetchJson(INDEX_URL, i => i && i.format===INDEX_FMT && Array.isArray(i.years) &&
-      i.years.length && i.years.every(y => Number.isInteger(+y) && +y>=1900 && +y<=9999));
-    years=[...new Set(ix.obj.years.map(Number))].sort((a,b)=>a-b);
-    offline=ix.cached;
-    if (!offline) await remember(INDEX_URL,ix.obj,id);
-  } catch (_) { offline=years.length>0; }
-  const year=requested || (years.length ? defaultYear(years) : null);
-  if (requested && !years.includes(requested)) years=[...years,requested].sort((a,b)=>a-b);
-  const url=year ? yearUrl(year) : LEGACY_URL;
-  let f;
-  try { f=await fetchJson(url,envelope); }
-  catch(e) {
-    /* μόνο στην αυτόματη επιλογή: αν λείπει το έτος προεπιλογής, άλλο αποθηκευμένο έτος (με σωστή επικεφαλίδα) */
-    if(requested || !years.length) throw e;
-    const now=new Date().getFullYear();
-    const choices=[...years.filter(y=>y<=now).sort((a,b)=>b-a), ...years.filter(y=>y>now).sort((a,b)=>a-b)];
-    for(const y of choices) {
-      if(y===year) continue;
-      try { return {...await fetchJson(yearUrl(y),envelope,true),year:y,url:yearUrl(y),years,offline:true,id}; } catch (_) {}
-    }
-    const legacy=await fetchJson(LEGACY_URL,envelope,true);
-    return {...legacy,year:null,url:LEGACY_URL,years:[],offline:true,id};
-  }
-  return {...f,year,url,years,offline,id};
+    return e?.format===FMT && e.cipher==='AES-256-CBC' && e.mac==='HMAC-SHA256' &&
+      Number.isInteger(e.kdf.iterations) && e.kdf.iterations>0 && e.kdf.iterations<=5000000 &&
+      atob(e.kdf.salt).length>=16 && atob(e.iv).length===16 &&
+      atob(e.tag).length===32 && !!e.ct && atob(e.ct).length%16===0;
+  } catch (_) { return false; }
 }
+async function fetchJson(url, controller) {
+  const wait=setTimeout(()=>controller.abort(),HEADER_TIMEOUT);
+  let r;
+  try {
+    r=await fetch(url+'?t='+Date.now(),{signal:controller.signal,cache:'no-store',credentials:'omit'});
+  } finally { clearTimeout(wait); }
+  observeClock(r);
+  if (r.status===404) return null;
+  if (!r.ok) throw Error('HTTP '+r.status);
+  return r.json();
+}
+async function cached(url,meta) {
+  try {
+    const r=await (await caches.open('odigoi-data')).match(url);
+    if (r && meta) {
+      meta.publishedAt=r.headers.get('X-Published-At');
+      meta.previousSalt=r.headers.get('X-Previous-Salt');
+    }
+    return r && await r.json();
+  } catch (_) { return null; }
+}
+function remember(url, obj, stamp, id) {
+  async function write() {
+    if (id!==sequence) return;
+    const cache=await caches.open('odigoi-data');
+    const old=await cache.match(url);
+    const isIndex=url===INDEX_URL;
+    const headers={'Content-Type':'application/json'};
+    if (!isIndex) headers['X-Published-At']=stamp;
+    if (old) {
+      const priorObj=await old.json().catch(()=>null);
+      const prior=isIndex ? indexOfYears(priorObj)?.updated : old.headers.get('X-Published-At');
+      if (rank(prior)>rank(stamp) || (isIndex && prior===stamp)) return;
+      if (!isIndex && envelope(priorObj)) {
+        if (prior===stamp && priorObj.tag===obj.tag) return;
+        const previous=priorObj.kdf.salt===obj.kdf.salt
+          ? old.headers.get('X-Previous-Salt') : priorObj.kdf.salt;
+        if (previous) headers['X-Previous-Salt']=previous;
+      }
+    }
+    if (id===sequence) await cache.put(url,new Response(JSON.stringify(obj),{headers}));
+  }
+  writes=writes.then(()=>navigator.locks ? navigator.locks.request('odigoi-data',write) : write()).catch(()=>{});
+  return writes;
+}
+async function timed(load, task) {
+  if (load.id!==sequence) return null;
+  const controller=new AbortController();
+  load.controllers.add(controller);
+  const timer=setTimeout(()=>controller.abort(),SOURCE_TIMEOUT);
+  try { return await task(controller); }
+  catch (_) { return null; }
+  finally { clearTimeout(timer); load.controllers.delete(controller); }
+}
+function source(base,load) {
+  const requests=new Map();
+  return {
+    index:null,
+    read(year,controller) {
+      if (this.index && !this.index.years.includes(year)) return null;
+      const url=this.index ? yearUrl(year) : LEGACY_URL;
+      if (!requests.has(url)) {
+        const get=async controller=>{
+          const obj=await fetchJson(base+url,controller);
+          return envelope(obj) ? {obj,year,index:this.index,url,cached:false} : null;
+        };
+        requests.set(url,controller ? get(controller).catch(()=>null) : timed(load,get));
+      }
+      return requests.get(url);
+    },
+    run(requested) {
+      return timed(load,async controller=>{
+        const index=await fetchJson(base+INDEX_URL,controller);
+        this.index=indexOfYears(index);
+        if (index!==null && !this.index) return null;
+        if (controller.signal.aborted) return null;
+        const year=requested || (this.index && defaultYear(this.index.years));
+        return this.read(year,controller);
+      });
+    }
+  };
+}
+async function localCandidate(year,index) {
+  const url=yearUrl(year);
+  const meta={};
+  const obj=year && await cached(url,meta);
+  if (envelope(obj)) return {obj,year,index,url,cached:true,stamp:meta.publishedAt,previousSalt:meta.previousSalt};
+  const legacy=await cached(LEGACY_URL);
+  if (envelope(legacy)) return {obj:legacy,year,index:null,url:LEGACY_URL,cached:true};
+  return null;
+}
+
 /* σημείωση στην κορυφή: χωρίς σύνδεση ή αποτυχημένη ανανέωση (εμφανίζονται αποθηκευμένα δεδομένα) */
 function staleNote() {
   if (!S.offline) return '';
@@ -119,73 +211,229 @@ function staleNote() {
     ? '<div class="offline">Η ανανέωση απέτυχε — εμφανίζεται η τελευταία αποθηκευμένη δημοσίευση. Πατήστε ⟳ για νέα προσπάθεια.</div>'
     : '<div class="offline">Χωρίς σύνδεση — εμφανίζεται η τελευταία αποθηκευμένη δημοσίευση.</div>';
 }
-async function verified(f,keys) {
-  const d=await decryptEnvelope(f.obj,keys);
-  if (!validData(d,f.year)) throw Error('data');
-  if (!f.cached) await remember(f.url,f.obj,f.id);
-  return d;
-}
-function prefetchYears(f,keys) {
-  for (const year of f.years) if (year!==S.year) {
-    const url=yearUrl(year);
-    fetchJson(url,envelope).then(r=>verified({...r,url,year,id:f.id},keys)).catch(()=>{});
-  }
-}
 function validData(d,year=null) {
   if (!d || !SCHEMAS.includes(d.schema) || !Array.isArray(d.colleagues) || !d.colleagues.length) return false;
   const n = d.colleagues.length;
+  const days=(Date.UTC(d.year+1,0,1)-Date.UTC(d.year,0,1))/86400000;
+  if (d.year<1900 || d.year>9999 || (d.firstDate && d.firstDate!==d.year+'-01-01')) return false;
   return ['leave','shifts','nights','pent','owed'].every(k => Array.isArray(d[k]) && d[k].length === n) &&
-    (!year || d.year === year) && Number.isInteger(d.year) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(d.publishedAt) &&
-    [365,366,368,369].includes(d.dayCount) && d.colleagues.every(c=>c && typeof c.name==='string') &&
-    ['nights','pent'].every(k=>d[k].every(r=>r && r.months?.length===12 && r.colors?.length===12)) &&
-    d.leave.every(a => a.length === d.dayCount) && d.shifts.every(a => a.length === d.dayCount) && d.owed.every(a => a.length === 12);
+    (!year || d.year === year) && Number.isInteger(d.year) && Number.isFinite(timestamp(d.publishedAt)) &&
+    [days,days+3].includes(d.dayCount) && d.colleagues.every(c=>c && typeof c.name==='string') &&
+    ['nights','pent'].every(k=>d[k].every(r=>r &&
+      Array.isArray(r.months) && r.months.length===12 &&
+      Array.isArray(r.colors) && r.colors.length===12 &&
+      r.colors.every(c=>!c || /^#[0-9a-f]{6}$/i.test(c)))) &&
+    ['leave','shifts'].every(k=>d[k].every(a=>Array.isArray(a) && a.length===d.dayCount &&
+      a.every(v=>v==null || typeof v==='string'))) &&
+    d.owed.every(a=>Array.isArray(a) && a.length===12 && a.every(o=>o && typeof o==='object'));
 }
-async function start(requested = S.years.length ? S.year : null) {
-  const id=++sequence;
-  if (!S.data) show('<div class="msg">Φόρτωση…</div>');
+function sameKey(a,b) { return a.salt===b.salt && a.iterations===b.iterations; }
+async function verify(f,keys) {
+  if (!f || !keys || !sameKey(f.obj.kdf,keys)) return null;
   try {
-    const f=await fetchEnvelope(requested,id);
-    const keys=S.keys || await loadKeys();
-    if (id!==sequence) return;
-    if (!keys) return lockScreen('', f);
-    try { await openData(f,keys); }
-    catch (e) {
-      if (id!==sequence) return;
-      if (e.message==='changed') {   /* τα αποθηκευμένα κλειδιά μένουν μέχρι να δοθεί σωστά ο νέος κωδικός */
-        S.keys=null; S.data=null;
-        return lockScreen('Ο κοινός κωδικός της εφαρμογής άλλαξε. Πληκτρολογήστε τον νέο κωδικό.', f);
-      }
-      if (!S.data && e.message==='badkey') return lockScreen('Ελέγξτε τον κωδικό.', f);
-      throw e;
-    }
-  } catch (_) {
-    if (id!==sequence) return;
-    if (S.data) { yearPicker(S.year); render(); }
-    else { show(''); $('#tabs').hidden=true; $('#pub').textContent=''; }
-    $('#main').insertAdjacentHTML('afterbegin','<div class="msg err">Μη διαθέσιμα δεδομένα '+(requested || '')+'. Δοκιμάστε ξανά.</div>');
+    const data=await decryptEnvelope(f.obj,keys);
+    if (validData(data,f.year)) return {...f,data,keys};
+  } catch (_) {}
+  return null;
+}
+function latest(rows,stamp) {
+  return rows.reduce((a,b)=>!a || rank(stamp(b))>rank(stamp(a)) ? b : a,null);
+}
+function choose(rows,requested) {
+  const valid=rows.filter(Boolean);
+  if (!valid.length) return null;
+  const indexed=valid.filter(r=>r.index);
+  const primary=latest(indexed,r=>r.index.updated);
+  const year=requested || primary?.data.year || latest(valid,r=>r.data.publishedAt).data.year;
+  const matches=valid.filter(r=>r.data.year===year);
+  const best=latest(matches,r=>r.data.publishedAt);
+  if (!best) return null;
+  const ix=latest(matches.filter(r=>r.index?.years.includes(year)),r=>r.index.updated);
+  return {...best,index:ix?.index,offline:!matches.some(r=>!r.cached && r.data.publishedAt===best.data.publishedAt)};
+}
+// Το updated αφορά ολόκληρο το ευρετήριο και ενδέχεται να προηγείται
+// του αντίστοιχου αρχείου. Μόνο η αποκρυπτογράφηση πιστοποιεί publishedAt.
+function needsKey(files,best) {
+  if (!best) return false;
+  const local=files.find(f=>f.cached && f.year===best.data.year);
+  const oldStamp=rank(local?.stamp || local?.index?.updated);
+  const accepted=rank(best.data.publishedAt);
+  const changed=local && !sameKey(local.obj.kdf,best.keys);
+  if (changed && oldStamp>accepted) return true;
+  const online=files.filter(f=>!f.cached && f.year===best.data.year && f.index);
+  const other=online.filter(f=>!sameKey(f.obj.kdf,best.keys));
+  if (!other.length) return false;
+
+  // Προηγούμενο salt μόνο για το ίδιο έτος. Επιτρέπεται η επαναχρησιμοποίηση
+  // όταν συμφωνούν και οι δύο πηγές και η δημοσίευση είναι μεταγενέστερη.
+  const previous=changed ? local.obj.kdf.salt : local?.previousSalt;
+  const agree=other.length===SOURCES.length &&
+    sameKey(other[0].obj.kdf,other[1].obj.kdf);
+  return other.some(f=>{
+    const updated=rank(f.index.updated);
+    if (f.obj.kdf.salt===previous) return !changed && agree && updated>accepted;
+    return updated>accepted || (updated===accepted && (agree || online.length===1));
+  });
+}
+function requestKey(load) {
+  S.keys=null; S.data=null; S.env=null;
+  document.querySelectorAll('.modal').forEach(m=>m.remove());
+  lockScreen('Επιβεβαιώστε τον κωδικό για τη νέα δημοσίευση.',load);
+}
+async function rememberYear(best,id) {
+  if (best.cached) return;
+  await remember(yearUrl(best.data.year),best.obj,best.data.publishedAt,id);
+  if (best.url===LEGACY_URL) await remember(LEGACY_URL,best.obj,best.data.publishedAt,id);
+}
+async function prefetchYears(load,best) {
+  for (const year of best.index?.years || []) {
+    if (load.id!==sequence) return;
+    if (year===best.data.year) continue;
+    const sources=load.sources.filter(s=>s.index?.years.includes(year));
+    if (!sources.length) continue;
+    const files=await Promise.all([localCandidate(year,best.index),...sources.map(s=>s.read(year))]);
+    const rows=await Promise.all(files.map(f=>verify(f,best.keys)));
+    const winner=choose(rows,year);
+    if (winner && !needsKey(files.filter(Boolean),winner)) await rememberYear(winner,load.id);
   }
 }
-async function openData(f,keys) {
-  let d;
-  try { d=await verified(f,keys); }
-  catch (e) {
-    if (f.cached) throw e;
-    if (e.message==='badkey' && keys.salt && f.obj.kdf.salt!==keys.salt) throw Error('changed');   /* νέος κοινός κωδικός */
-    try { f={...f,...await fetchJson(f.url,envelope,true)}; d=await verified(f,keys); }
-    catch (_) { throw e; }
-  }
-  if (f.id!==sequence) return false;
+function present(best) {
+  const d=best.data;
   const first=!S.data || S.year!==d.year;
-  Object.assign(S,{data:d,year:d.year,years:f.years,url:f.url,env:f.obj,keys,offline:f.offline||f.cached});
+  if (!first && rank(S.data.publishedAt)>rank(d.publishedAt)) return;
+  const years=best.index?.years || [d.year];
+  const changed=first || S.data.publishedAt!==d.publishedAt || S.offline!==best.offline ||
+    S.years.join()!==years.join() || S.env.tag!==best.obj.tag;
+  Object.assign(S,{data:d,year:d.year,years,url:best.url,env:best.obj,keys:best.keys,offline:best.offline});
+  if (!changed && !$('#main > .msg.err')) { if ($('#ySel option:disabled')) yearPicker(d.year); return; }
   document.querySelectorAll('.modal').forEach(m=>m.remove());
-  if (!S.offline) prefetchYears(f,keys);
   const dt = d.publishedAt.replace('T', ' ').split(/[- :]/);
   $('#pub').innerHTML = 'Τελευταία δημοσίευση:<br><b>' + dt[2] + '/' + dt[1] + '/' + dt[0] + ' ' + dt[3] + ':' + dt[4] + '</b>';
   $('#tabs').hidden = false;
   yearPicker(d.year);
   if (first) initPositions();
-  render(); return true;
+  render();
 }
+async function finish(load,best) {
+  if (load.id!==sequence) return;
+  present(best);
+  if (!load.saved.has(best.obj)) await rememberYear(best,load.id);
+  if (best.index && load.sources.some(s=>s.index===best.index))
+    await remember(INDEX_URL,best.index,best.index.updated,load.id);
+  if (load.id===sequence) prefetchYears(load,best).catch(()=>{});
+}
+function cancelLoad() {
+  ++sequence;
+  activeLoad?.controllers.forEach(c=>c.abort());
+}
+async function start(requested = S.year) {
+  cancelLoad();
+  const load=activeLoad={id:sequence,controllers:new Set(),files:[],saved:new Set(),requested};
+  load.sources=SOURCES.map(base=>source(base,load));
+  if (!S.data) show('<div class="msg">Φόρτωση…</div>');
+  const network=load.sources.map(s=>s.run(requested));
+  const [keys,index]=await Promise.all([S.keys || loadKeys(),cached(INDEX_URL).then(indexOfYears)]);
+  if (load.id!==sequence) return;
+  const year=requested || (index && defaultYear(index.years));
+  const rows=[];
+  const local=await localCandidate(year,index);
+  if (load.id!==sequence) return;
+  if (S.data && S.year===year) {
+    rows.push({data:S.data,keys:S.keys,obj:S.env,year,url:S.url,index,cached:true});
+  }
+  async function accept(file) {
+    if (!file || load.id!==sequence) return;
+    load.files.push(file);
+    if (!keys) {
+      if (load.files.length===1) lockScreen('',load);
+      return;
+    }
+    const row=await verify(file,keys);
+    if (!row || load.id!==sequence) return;
+    rows.push(row);
+    const best=choose(rows,requested);
+    if (best && !needsKey(load.files,best)) {
+      // Όσο εκκρεμεί απάντηση, η προσωρινή προβολή της cache δεν σημαίνει αποτυχία.
+      if (!best.offline || S.year!==best.data.year || !S.data) {
+        present({...best,offline:best.offline && navigator.onLine===false});
+      }
+      if (!best.cached && !load.saved.has(best.obj)) {
+        load.saved.add(best.obj);
+        await rememberYear(best,load.id);
+      }
+    }
+  }
+  await accept(local);
+  load.pending=new Set();
+  for (const request of network) {
+    const task=request.then(accept).finally(()=>load.pending.delete(task));
+    load.pending.add(task);
+  }
+  await Promise.all(load.pending);
+  if (load.id!==sequence) return;
+  // Στην αυτόματη εκκίνηση επιτρέπεται άλλο διαθέσιμο έτος με τη δική του επικεφαλίδα.
+  if (!requested && !rows.length && index && (!load.files.length ||
+      (keys && load.files.every(f=>f.cached && sameKey(f.obj.kdf,keys))))) {
+    for (const y of index.years) {
+      if (y!==year) await accept(await localCandidate(y,index));
+      if (rows.length || (!keys && load.files.length)) break;
+    }
+  }
+  if (load.id!==sequence || (!keys && load.files.length)) return;
+  const best=choose(rows,requested);
+  if (best && !needsKey(load.files,best)) return finish(load,best);
+  if (load.files.length && (needsKey(load.files,best) ||
+      (!best && load.files.some(f=>!sameKey(f.obj.kdf,keys))))) {
+    return requestKey(load);
+  }
+  if (S.data) { yearPicker(S.year); render(); }
+  else { show(''); $('#tabs').hidden=true; $('#pub').textContent=''; }
+  $('#main').insertAdjacentHTML('afterbegin','<div class="msg err">Μη διαθέσιμα δεδομένα '+(requested || '')+'. Δοκιμάστε ξανά.</div>');
+}
+async function unlock(load,password,remember) {
+  const derived=new Map(), rows=[];
+  // Δοκιμή σε όσα αρχεία έχουν ήδη φτάσει. Αν κανένα δεν ανοίξει,
+  // περιμένουμε τυχόν δεύτερη πηγή πριν εμφανίσουμε λάθος κωδικό.
+  async function attempt() {
+    const files=load.files.slice(rows.length);
+    rows.push(...await Promise.all(files.map(async f=>{
+      const {salt,iterations}=f.obj.kdf;
+      const id=salt+':'+iterations;
+      if (!derived.has(id)) derived.set(id,deriveKeys(password,salt,iterations));
+      return verify(f,await derived.get(id));
+    })));
+    return choose(rows,load.requested);
+  }
+  let best=await attempt();
+  while (load.id===sequence && (load.files.length>rows.length || (!best && load.pending.size))) {
+    if (load.files.length===rows.length) await Promise.race(load.pending);
+    best=await attempt();
+  }
+  if (load.id!==sequence) return;
+  const mixed=new Set(load.files.map(f=>f.obj.kdf.salt)).size>1;
+  if (!best) throw Error(mixed ? 'mixed' : 'badkey');
+  if (needsKey(load.files,best)) throw Error('mixed');
+  if (remember) await saveKeys(best.keys).catch(()=>{});
+  else await forgetKeys();
+  await finish(load,best);
+
+  // Δεν διατηρούμε το συνθηματικό εν αναμονή αργού δικτύου.
+  followLogin(load,best,rows.length).catch(()=>{});
+}
+async function followLogin(load,best,count) {
+  while (load.id===sequence && (load.pending.size || count<load.files.length)) {
+    if (count===load.files.length) await Promise.race(load.pending);
+    if (load.id!==sequence || count===load.files.length) continue;
+    const arrived=load.files.slice(count);
+    count+=arrived.length;
+    const late=await Promise.all(arrived.map(f=>verify(f,best.keys)));
+    if (load.id!==sequence) return;
+    best=choose([best,...late],load.requested);
+    if (needsKey(load.files,best)) return requestKey(load);
+    await finish(load,best);
+  }
+}
+
 /* επιλογή έτους (αυτόματη λίστα από το data/years.json) */
 function yearPicker(cur) {
   const box = $('#yearBox'); if (!box) return;
@@ -213,13 +461,13 @@ function lockScreen(note,f) {
     const btn = $('#go'); btn.disabled = true; btn.textContent = 'Έλεγχος…'; $('#lerr').textContent = '';
     const remember = $('#rem').checked;            // διαβάζεται πριν αλλάξει η οθόνη
     try {
-      const keys = await deriveKeys($('#pw').value, f.obj.kdf.salt, f.obj.kdf.iterations);
-      if (!await openData(f,keys)) return;
-      if (remember) { try { await saveKeys(keys); } catch (e) {} }
+      await unlock(f,$('#pw').value,remember);
     } catch (e) {
       if (f.id!==sequence) return;
       S.keys = null; btn.disabled = false; btn.textContent = 'Είσοδος';
-      $('#lerr').textContent = e.message === 'badkey' ? 'Λάθος κωδικός.' : 'Τα δεδομένα δεν μπορούν να διαβαστούν.';
+      $('#lerr').textContent = e.message==='mixed'
+        ? 'Οι πηγές διαφέρουν. Ελέγξτε τον νέο κωδικό ή πατήστε ⟳ για ανανέωση.'
+        : e.message === 'badkey' ? 'Λάθος κωδικός.' : 'Τα δεδομένα δεν μπορούν να διαβαστούν.';
     }
   };
 }
@@ -304,8 +552,43 @@ function leaveTeam(people) {
     <tbody>${rows}</tbody></table>
     <div class="note">Κ.Α. Κανονική άδεια · Β.Α. Βραχεία άδεια<br>Υπόλοιπα σε ημέρες</div></div>`;
 }
+// Η κινητή μεγέθυνση μπορεί να εφαρμόζεται και στις τιμές px που γράφουμε.
+// Η δεύτερη μέτρηση ξεκινά από την τιμή CSS που ορίσαμε, όχι από τη μεγεθυμένη.
+function fitCalendar() {
+  const cal=$('.cal');
+  if (!cal) return;
+  for (const el of cal.querySelectorAll('[data-fit]')) {
+    el.style.removeProperty('font-size');
+    delete el.dataset.fit;
+  }
+  const range=document.createRange();
+  let groups=['.ch div','.dn','.cnt'].map(selector=>({cells:cal.querySelectorAll(selector)}));
+  for (let pass=0; pass<2; pass++) {
+    const changes=[];
+    for (const {cells,size} of groups) {
+      let scale=1;
+      for (const el of cells) {
+        range.selectNodeContents(el);
+        const width=range.getBoundingClientRect().width;
+        const available=el.getBoundingClientRect().width-2;
+        if (available>0 && width>available) scale=Math.min(scale,available/width);
+      }
+      if (scale<1) {
+        const base=size ?? parseFloat(getComputedStyle(cells[0]).fontSize);
+        changes.push({cells,size:Math.floor(base*scale*10)/10});
+      }
+    }
+    if (!changes.length) break;
+    for (const {cells,size} of changes) for (const el of cells) {
+      el.dataset.fit='1';
+      el.style.fontSize=size+'px';
+    }
+    groups=changes;
+  }
+}
 /* μακριά ονόματα: μικραίνει λίγο τη γραμματοσειρά αντί να κοπούν */
 function fitTeam() {
+  fitCalendar();
   const uls = document.querySelectorAll('.team ul'); if (!uls.length) return;
   const over = () => [...document.querySelectorAll('.team li')].some(l => l.scrollWidth > l.clientWidth + 1);
   let fs = parseFloat(getComputedStyle(uls[0]).fontSize);
@@ -400,6 +683,7 @@ async function checkVersion() {
     if (swReg) swReg.update().catch(()=>{});
     const r = await fetch('version.json?t=' + Date.now(), {cache:'no-store'});
     if (!r.ok) return;
+    observeClock(r);
     const v = (await r.json()).version;
     if (typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && cmpVer(v, APP_VERSION) > 0 && S.newVersion !== v) { S.newVersion = v; if (S.data) render(); }
   } catch (_) {}
@@ -433,10 +717,10 @@ function wire() {
   $('#btnRefresh').onclick = () => { checkVersion(); start(); };
   $('#btnLock').onclick = async () => {
     if (!confirm('Να ξεχάσει αυτή η συσκευή τον κωδικό; Θα χρειαστεί να τον πληκτρολογήσετε ξανά.')) return;
-    ++sequence; S.keys=null; S.data=null; $('#yearBox').hidden=true; $('#tabs').hidden=true; show(''); await forgetKeys(); start();
+    cancelLoad(); S.keys=null; S.data=null; S.env=null; document.querySelectorAll('.modal').forEach(m=>m.remove()); $('#yearBox').hidden=true; $('#tabs').hidden=true; show(''); await forgetKeys(); start();
   };
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkVersion(); if (S.data) start(); } });
-  window.addEventListener('online', () => { checkVersion(); if (S.data) start(); });
+  window.addEventListener('online', () => { checkVersion(); if (S.data || !$('#lf')) start(); });
   if ('serviceWorker' in navigator) {
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js?v=' + APP_VERSION, {updateViaCache:'none'}).then(r => { swReg = r; }).catch(() => {});
